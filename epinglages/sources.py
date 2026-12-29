@@ -171,8 +171,12 @@ class Release(Source):
 class Npm(Source):
     """Des paquets d'un même dépôt, montés ensemble : l'un peut avoir besoin de l'autre."""
 
+    @property
+    def dossier(self):
+        return self.racine / self.conf.get("dossier", ".")
+
     def lire(self):
-        deps = json.loads((self.racine / "package.json").read_text())["dependencies"]
+        deps = json.loads((self.dossier / "package.json").read_text())["dependencies"]
         self.montees = {}
         for paquet in self.conf["paquets"]:
             actuelle = valider(deps.get(paquet), f"package.json, {paquet}")
@@ -209,9 +213,9 @@ class Npm(Source):
         for paquet, (_, version) in self.montees.items():
             self.verifier_provenance(paquet, version)
         lancer(["npm", "install", "--save-exact", "--ignore-scripts",
-                *(f"{p}@{v[1]}" for p, v in self.montees.items())], dossier=self.racine, reprises=2)
-        lancer(["npm", "audit", "signatures"], dossier=self.racine, reprises=2)
-        deps = json.loads((self.racine / "package.json").read_text())["dependencies"]
+                *(f"{p}@{v[1]}" for p, v in self.montees.items())], dossier=self.dossier, reprises=2)
+        lancer(["npm", "audit", "signatures"], dossier=self.dossier, reprises=2)
+        deps = json.loads((self.dossier / "package.json").read_text())["dependencies"]
         for paquet, (_, version) in self.montees.items():
             if deps[paquet] != version:
                 raise Echec(f"package.json épingle {paquet} {deps[paquet]} au lieu de {version}")

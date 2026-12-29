@@ -32,5 +32,39 @@ class TestReleaseIncomplete(unittest.TestCase):
         self.assertEqual(self.lire(("v1.1", 4, False), ("v0.9", 40, False)), (False, "", "v1.1"))
 
 
+class TestNpmDossier(unittest.TestCase):
+    def monter(self, conf, sous_dossier):
+        """Monte le paquet p dans un dépôt simulé ; rend les dossiers où npm a écrit ou vérifié."""
+        with tempfile.TemporaryDirectory() as t:
+            dossier = Path(t, sous_dossier)
+            dossier.mkdir(exist_ok=True)
+            paquet_json = dossier / "package.json"
+            paquet_json.write_text(json.dumps({"dependencies": {"@o/p": "1.0.0"}}))
+            appels = []
+
+            def lancer(commande, *, dossier=None, **_):
+                if commande[1] == "view":
+                    return "1.1.0\n"
+                appels.append((commande[1], Path(dossier).relative_to(t).as_posix()))
+                if commande[1] == "install":
+                    paquet_json.write_text(json.dumps({"dependencies": {"@o/p": "1.1.0"}}))
+                return ""
+
+            self.addCleanup(setattr, sources, "lancer", sources.lancer)
+            sources.lancer = lancer
+            s = sources.Npm("x", {"depot": "o/d", "workflow": "w", "paquets": ["@o/p"], **conf}, t, Path(t, "tmp"))
+            s.verifier_provenance = lambda *_: None
+            self.assertTrue(s.en_retard())
+            s.appliquer()
+            return s.nouvelle, appels
+
+    def test_racine_par_defaut(self):
+        self.assertEqual(self.monter({}, "."), ("p 1.1.0", [("install", "."), ("audit", ".")]))
+
+    def test_sous_dossier(self):
+        self.assertEqual(self.monter({"dossier": "page"}, "page"),
+                         ("p 1.1.0", [("install", "page"), ("audit", "page")]))
+
+
 if __name__ == "__main__":
     unittest.main()
