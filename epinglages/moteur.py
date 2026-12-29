@@ -69,6 +69,17 @@ def corps_de_pr(lot, action):
     ])
 
 
+def a_reprendre(attend, epinglees):
+    """Une version bloquée a pu échouer faute d'une autre source, elle aussi en retard : elle est
+    réessayée une fois, quand toutes celles-là ont avancé."""
+    return bool(attend) and all(epinglees.get(s, v) != v for s, v in attend.items())
+
+
+def fichiers_interdits(racine, base):
+    touches = git(racine, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0")
+    return [f for f in touches if f.lower().startswith(".github/")]
+
+
 def preparer(racine, conf, depot, distant, temporaire):
     issues = depot.issues()
     pr = depot.pr()
@@ -80,6 +91,7 @@ def preparer(racine, conf, depot, distant, temporaire):
         remettre(racine, base)
 
     sources, retard, a_jour, echecs, incompletes = {}, {}, [], {}, {}
+    epinglees, illisibles = {}, set()
     for s in charger(conf, racine, temporaire):
         try:
             if s.en_retard():
@@ -88,11 +100,14 @@ def preparer(racine, conf, depot, distant, temporaire):
                 a_jour.append(s.nom)
             if s.incomplete:
                 incompletes[s.nom] = s.incomplete
+            epinglees[s.nom] = s.ancienne
             print(f"{s.nom} : {s.ancienne or 'à jour'}" + (f" -> {s.nouvelle}" if s.nom in retard else ""))
         except (Echec, ValueError, KeyError, OSError) as e:
             avertir(f"{s.nom} : lecture impossible, au passage suivant. {e}")
+            illisibles.add(s.nom)
     # Une source dont l'écriture a échoué est toujours réessayée : seuls la CI ou un refus bloquent.
-    bloquees = {s: v for s, (_, v, genre) in issues.items() if genre in ("ci", "refus")}
+    bloquees = {s: v for s, (_, v, genre, attend) in issues.items()
+                if genre == "refus" or genre == "ci" and not a_reprendre(attend, epinglees)}
     if refusee:
         bloquees |= refusee[1]
     main = depot.main(pr, base) if pr and pr.ci == "rouge" and not pr.humaine else None
@@ -107,6 +122,8 @@ def preparer(racine, conf, depot, distant, temporaire):
         try:
             note = s.appliquer()
             git(racine, "add", "-A")
+            if interdits := fichiers_interdits(racine, "HEAD"):
+                raise Echec(f"elle modifie {', '.join(interdits)}, ce que le moteur refuse")
             if not git(racine, "status", "--porcelain"):
                 print(f"{nom} : aucun changement")
                 continue
@@ -116,18 +133,29 @@ def preparer(racine, conf, depot, distant, temporaire):
             avertir(f"{nom} : écriture impossible. {e}")
             echecs[nom] = {"version": s.nouvelle, "erreur": str(e), "lien": s.lien}
             remettre(racine, avant)
+            if conf.get("preparation"):
+                # node_modules peut garder la version refusée, et une autre source s'en servir.
+                lancer(conf["preparation"], dossier=racine, reprises=1)
 
+    genre = action.genre if lot or action.genre != "proposer" else "rien"
+    if genre == "rien" and pr and not action.bloquer and illisibles & set(pr.versions):
+        genre = "attendre"  # Une panne de lecture ne vide pas la PR.
     debloquer = {s: issues[s][0] for s in a_jour if s in issues}
     if github.ALERTE in issues and (pr is None or pr.ci == "vert"):
         debloquer[github.ALERTE] = issues[github.ALERTE][0]
     plan = {
-        "genre": action.genre if lot or action.genre != "proposer" else "rien",
+        "genre": genre,
         "base": base, "pr": pr and {"numero": pr.numero, "tete": pr.tete, "base": pr.base}, "lot": lot,
         "main_rouge": bool(main) and main.ci in ("rouge", "annule"), "raison": action.raison, "echecs": echecs,
         "refus": refusee and {"numero": refusee[0], "versions": refusee[1]}, "alerte": action.alerte,
-        "bloquer": {s: {"version": v, "lien": sources[s].lien} for s, v in action.bloquer.items()},
+        "bloquer": {s: {"version": v, "lien": sources[s].lien,
+                        # Une seule reprise par version : au second blocage, plus rien à attendre.
+                        "attend": {} if s in issues and issues[s][1:3] == (v, "ci") else
+                        {r: epinglees[r] for r in retard if r != s}}
+                    for s, v in action.bloquer.items()},
         # Ne remplace pas l'issue d'une version bloquée ou impossible à écrire.
-        "incompletes": {s: v for s, v in incompletes.items() if s not in bloquees and s not in echecs},
+        "incompletes": {s: v for s, v in incompletes.items()
+                        if s not in bloquees and s not in echecs and s not in action.bloquer},
         "debloquer": debloquer,
     }
     if lot:
@@ -153,7 +181,8 @@ SUITE = (
 ALERTES = {
     "main-rouge": "La CI de `main` reste rouge après plusieurs relances. Les épinglages attendent : aucune "
                   "version n'est en cause. Le moteur la relance encore toutes les six heures, et reprend "
-                  "dès que `main` est réparé.",
+                  "dès que `main` est réparé. Si une des versions de la PR le répare mais qu'une autre "
+                  "casse la CI, fermer la PR, puis l'issue de la version à reprendre.",
     "sans-verdict": "La CI de la PR d'épinglage a été annulée ou n'est jamais partie, plusieurs fois de suite. "
                     "Aucune version n'est en cause. Le moteur réessaie toutes les trois heures.",
 }
@@ -164,7 +193,7 @@ def tenir_les_issues(plan, depot):
     for source, b in plan["bloquer"].items():
         depot.bloquer(source, b["version"], "ci", f"Épinglage bloqué : {source} {b['version']}",
                       f"La version [{b['version']}]({b['lien']}) de `{source}`, seule dans la PR #{pr['numero']}, "
-                      f"laisse la CI rouge à chaque essai, alors que celle de `main` est verte.\n\n{SUITE}")
+                      f"laisse la CI rouge à chaque essai, alors que celle de `main` est verte.\n\n{SUITE}", b["attend"])
     if refus := plan["refus"]:
         for source, version in refus["versions"].items():
             depot.bloquer(source, version, "refus", f"Épinglage refusé : {source} {version}",
@@ -195,8 +224,7 @@ def refaire_le_commit(racine, plan, distant, identite):
     git(racine, "fetch", "--quiet", "--depth", "1", distant, base)
     git(racine, "read-tree", base)
     git(racine, "apply", "--cached", "--whitespace=nowarn", entree=base64.b64decode(plan["correctif"]))
-    touches = git(racine, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0")
-    if interdits := [f for f in touches if f.lower().startswith(".github/")]:
+    if interdits := fichiers_interdits(racine, base):
         raise RuntimeError(f"correctif refusé, il touche à {', '.join(interdits)}")
     nom, courriel = identite
     env = {f"GIT_{role}_{quoi}": v for role in ("AUTHOR", "COMMITTER")
@@ -234,7 +262,9 @@ def publier(racine, plan, depot, distant, identite):
         depot.fusionner(numero)
         print(f"::notice::PR #{numero} : {plan['titre']}")
     elif plan["genre"] == "rien" and pr:
-        depot.fermer_pr(pr["numero"], "Plus rien à épingler dans cette PR : fermée par le moteur.")
+        depot.fermer_pr(pr["numero"], 
+                        "Aucune version de cette PR ne reste à épingler, ou aucune n'a pu être écrite : fermée par "
+                        "le moteur. Il ouvre une autre PR dès qu'il y a une version à proposer.")
 
 
 def lire_plan(chemin):

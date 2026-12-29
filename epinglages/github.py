@@ -6,7 +6,7 @@ import subprocess
 import time
 from datetime import UTC, datetime
 
-from .decision import PR, Main
+from .decision import PR, RELANCES_MAX, Main
 
 BRANCHE = "chore/epinglages"
 ETIQUETTE = "epinglage-bloque"
@@ -14,6 +14,8 @@ REFUSEE = "epinglage-refuse"
 ALERTE = "*"  # source fictive de l'issue qui signale une panne de CI
 CI_MAX_HEURES = 3
 MAIN_REPOS_HEURES = 6
+# GitHub refuse de relancer un run au-delà de 30 jours ou de 50 tentatives.
+RELANCE_MAX_JOURS, RELANCE_MAX_TENTATIVES = 29, 50
 MARQUE = re.compile(r"<!-- epinglages (\{.*?\}) -->")
 
 
@@ -52,6 +54,10 @@ def heures(date):
     return (datetime.now(UTC) - datetime.fromisoformat(date)).total_seconds() / 3600
 
 
+def relancable(run):
+    return heures(run["created_at"]) < RELANCE_MAX_JOURS * 24 and run["run_attempt"] < RELANCE_MAX_TENTATIVES
+
+
 def etat_ci(checks, exiges):
     """« rouge » dès qu'un check exigé a échoué, « vert » s'ils sont tous passés, « annule » si l'un
     d'eux est fini sans verdict."""
@@ -83,8 +89,9 @@ class Depot:
         if not runs:
             return "absent", []
         suites = {r["check_suite_id"] for r in runs.values()}
-        checks = [c for c in api(f"repos/{self.nom}/commits/{sha}/check-runs?per_page=100")["check_runs"]
-                  if c["check_suite"]["id"] in suites]
+        # Par suite et non par commit : un commit de main porte aussi les checks de tous les crons.
+        checks = [c for s in sorted(suites)
+                  for c in api(f"repos/{self.nom}/check-suites/{s}/check-runs?per_page=100")["check_runs"]]
         etats = set()
         for w in set(self.exiges.values()):
             if w not in runs:
@@ -141,8 +148,9 @@ class Depot:
         etat, runs = self.ci(pr.base, "push")
         if not runs:
             return Main(avance=pr.base != tete)
-        return Main(etat, max(r["run_attempt"] for r in runs), pr.base != tete,
-                    all(r["run_started_at"] > pr.ci_finie for r in runs),
+        possible = all(relancable(r) for r in runs)
+        return Main(etat, max(r["run_attempt"] for r in runs) if possible else RELANCES_MAX, pr.base != tete,
+                    not possible or all(r["run_started_at"] > pr.ci_finie for r in runs),
                     min(heures(r["updated_at"]) for r in runs) > MAIN_REPOS_HEURES)
 
     def refusee(self):
@@ -159,12 +167,12 @@ class Depot:
         return p["number"], versions
 
     def issues(self):
-        """{source: (numéro, version, genre)} des issues ouvertes par le robot."""
+        """{source: (numéro, version, genre, attend)} des issues ouvertes par le robot."""
         trouvees = {}
         for i in api(f"repos/{self.nom}/issues?state=open&labels={ETIQUETTE}&per_page=100"):
             lu = lire_marque(i["body"])
             if i["user"]["login"] == self.robot and "source" in lu:
-                trouvees[lu["source"]] = (i["number"], lu["version"], lu["genre"])
+                trouvees[lu["source"]] = (i["number"], lu["version"], lu["genre"], lu.get("attend", {}))
         return trouvees
 
     # --- écritures : jeton de l'App ---
@@ -218,11 +226,13 @@ class Depot:
             if "already_exists" not in str(e) and "422" not in str(e):
                 raise
 
-    def bloquer(self, source, version, genre, titre, corps):
-        corps += "\n\n" + marque(source=source, version=version, genre=genre)
+    def bloquer(self, source, version, genre, titre, corps, attend=None):
+        """attend : {source: version épinglée} des sources en retard au moment du blocage."""
+        attend = attend or {}
+        corps += "\n\n" + marque(source=source, version=version, genre=genre, attend=attend)
         existante = self.issues().get(source)
         if existante:
-            if existante[1:] != (version, genre):
+            if existante[1:] != (version, genre, attend):
                 api(f"repos/{self.nom}/issues/{existante[0]}", methode="PATCH", title=titre, body=corps)
             return
         self.etiquette(ETIQUETTE, "Épinglage qui demande une correction")
@@ -236,6 +246,8 @@ class Depot:
     def relancer(self, sha):
         """Relance la CI de main sur ce commit : les jobs en échec, ou tout si elle était verte."""
         for r in self.ci(sha, "push")[1]:
-            if r["status"] == "completed":
+            if not relancable(r):
+                print(f"::warning::Le run {r['id']} de main est trop ancien ou déjà relancé trop de fois.")
+            elif r["status"] == "completed":
                 quoi = "rerun" if r["conclusion"] == "success" else "rerun-failed-jobs"
                 api(f"repos/{self.nom}/actions/runs/{r['id']}/{quoi}", methode="POST")

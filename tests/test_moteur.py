@@ -54,8 +54,8 @@ class FauxDepot:
     def issues(self):
         return dict(self.bloc)
 
-    def bloquer(self, source, version, genre, titre, corps):
-        self.bloc[source] = (len(self.bloc) + 100, version, genre)
+    def bloquer(self, source, version, genre, titre, corps, attend=None):
+        self.bloc[source] = (len(self.bloc) + 100, version, genre, attend or {})
 
     def debloquer(self, numero, raison):
         self.bloc = {s: b for s, b in self.bloc.items() if b[0] != numero}
@@ -156,7 +156,7 @@ class TestPassages(unittest.TestCase):
             else:
                 self.fusionner()
         self.assertEqual(self.contenu("main"), {"a": "2", "b": "1", "c": "2"})
-        self.assertEqual(self.depot.bloc["b"][1:], ("2", "ci"))
+        self.assertEqual(self.depot.bloc["b"][1:3], ("2", "ci"))
         self.passage(a="2", b="3", c="2")  # version suivante : essayée aussitôt
         self.fusionner()
         self.passage(a="2", b="3", c="2")
@@ -188,7 +188,7 @@ class TestPassages(unittest.TestCase):
         self.passage(a="2")
         self.depot.ci, self.depot.etat_main = "rouge", Main("rouge", tentatives=3)
         self.passage(a="2")
-        self.assertEqual(self.depot.bloc["*"][1:], ("main-rouge", "alerte"))
+        self.assertEqual(self.depot.bloc["*"][1:3], ("main-rouge", "alerte"))
         self.depot.ci = "vert"
         self.passage(a="2")
         self.assertEqual(self.depot.bloc, {})
@@ -236,7 +236,7 @@ class TestPassages(unittest.TestCase):
         self.passage(a="2", b="2")
         self.depot.fermee, self.depot.ouverte = (1, {"a": "2", "b": "2"}), None
         self.passage(a="2", b="2", c="2")
-        self.assertEqual({s: b[1:] for s, b in self.depot.bloc.items()},
+        self.assertEqual({s: b[1:3] for s, b in self.depot.bloc.items()},
                          {"a": ("2", "refus"), "b": ("2", "refus")})
         self.assertEqual(self.contenu(BRANCHE), {"a": "1", "b": "1", "c": "2"})
         self.fusionner()
@@ -244,13 +244,77 @@ class TestPassages(unittest.TestCase):
         self.passage(a="2", b="2", c="2")
         self.assertEqual(self.contenu(BRANCHE), {"a": "1", "b": "2", "c": "2"})
 
-    def test_correctif_qui_touche_aux_workflows_refuse(self):
+    def test_source_qui_touche_aux_workflows_ecartee(self):
         self.conf["sources"]["a"]["appliquer"] = "mkdir -p .github/workflows; echo x > .github/workflows/x.yml"
+        self.passage(a="2", b="2")
+        self.assertEqual(self.contenu(BRANCHE), {"a": "1", "b": "2", "c": "1"})
+        self.assertEqual(self.depot.bloc["a"][1:3], ("2", "ecriture"))
+
+    def test_correctif_qui_touche_aux_workflows_refuse_a_la_publication(self):
         plan = self.preparer(a="2")
-        self.assertIn(b".github/workflows/x.yml", base64.b64decode(plan["correctif"]))
+        (self.clone / ".github").mkdir()
+        (self.clone / ".github" / "x").write_text("x")
+        self.sh(self.clone, "git", "add", "-A")
+        plan["correctif"] = base64.b64encode(subprocess.run(
+            ["git", "diff", "--cached", "--binary", plan["base"]], cwd=self.clone, capture_output=True,
+            check=True).stdout).decode()
         with self.assertRaisesRegex(RuntimeError, "refusé"):
             self.publier(plan)
         self.assertIsNone(self.depot.ouverte)
+
+    def rejouer(self, fautif, passages=30, **amont):
+        """Passages successifs ; fautif(contenu de la branche) dit si la CI est rouge. Rend le nombre de PR."""
+        for _ in range(passages):
+            self.passage(**amont)
+            if self.depot.ouverte:
+                if fautif(self.contenu(BRANCHE)):
+                    self.depot.ci = "rouge"
+                else:
+                    self.fusionner()
+        return self.depot.numero
+
+    def test_release_incomplete_n_efface_pas_le_blocage(self):
+        vrai = sources.Commande.lire
+
+        def lire(source):
+            vrai(source)
+            source.incomplete = "3" if source.nom == "a" else ""
+        self.addCleanup(setattr, sources.Commande, "lire", vrai)
+        sources.Commande.lire = lire
+        self.assertEqual(self.rejouer(lambda c: c["a"] == "2", a="2"), 1)
+        self.assertEqual(self.depot.bloc["a"][1:3], ("2", "ci"))
+
+    def test_version_qui_en_attendait_une_autre_reprise_une_fois(self):
+        def fautif(c):
+            return c["a"] == "2" or (c["b"] == "2" and c["a"] == "1")
+        self.rejouer(fautif, a="2", b="2")
+        self.assertEqual(self.contenu("main"), {"a": "1", "b": "1", "c": "1"})
+        self.rejouer(fautif, a="3", b="2")
+        self.assertEqual(self.contenu("main"), {"a": "3", "b": "2", "c": "1"})
+        self.assertEqual(self.depot.bloc, {})
+
+    def test_version_vraiment_fautive_reprise_une_seule_fois(self):
+        def fautif(c):
+            return c["b"] == "2"
+        self.rejouer(fautif, a="2", b="2")
+        nombre = self.depot.numero
+        for v in "3456":
+            self.rejouer(fautif, passages=10, a=v, b="2")
+        self.assertEqual(self.depot.bloc["b"][1:], ("2", "ci", {}))
+        self.assertLessEqual(self.depot.numero - nombre, 5)
+
+    def test_panne_de_lecture_ne_ferme_pas_la_pr(self):
+        self.passage(a="2")
+        self.depot.ci = "annule"
+        self.conf["sources"]["a"]["verifier"] = "exit 1"
+        self.assertEqual(self.passage(a="2")["genre"], "attendre")
+        self.assertIsNotNone(self.depot.ouverte)
+
+    def test_preparation_refaite_apres_un_echec_d_ecriture(self):
+        self.conf["preparation"] = f"echo x >> {self.tmp}/npm"
+        self.conf["sources"]["a"]["appliquer"] = "exit 1"
+        self.passage(a="2", b="2")
+        self.assertEqual((self.tmp / "npm").read_text().split(), ["x", "x"])
 
     def test_fichiers_binaires_crlf_et_supprimes_transmis(self):
         self.conf["sources"]["a"]["appliquer"] = r"printf '\0\377\r\n' > image; printf 'x\r\n' > a; rm b"
