@@ -111,9 +111,9 @@ def decider(retard, bloquees, pr=None, main=None):
         return Action("proposer", reste or lot, raison="version de la PR dépassée")
     if pr.essais < ESSAIS_MAX:
         return Action("proposer", [source], pr.essais + 1, raison="CI rouge : nouvel essai")
-    if main.ci == "vert" and pr.essais == ESSAIS_MAX:
-        if not main.temoin:
+    if pr.essais == ESSAIS_MAX:
+        if main.ci == "vert" and not main.temoin:
             return Action("relancer-main", raison=f"CI de main relancée avant d'accuser {source} {version}")
-        return Action("proposer", [source], pr.essais + 1, raison="main est vert : dernier essai")
+        return Action("proposer", [source], pr.essais + 1, raison="CI rouge : dernier essai")
     return Action("proposer" if reste else "rien", reste, bloquer={source: version},
                   raison=f"{source} {version} casse la CI")

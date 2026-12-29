@@ -41,7 +41,7 @@ class TestDepot(unittest.TestCase):
 
     def ouvrir(self, **k):
         commit = {"author": {"login": ROBOT}, "committer": {"login": k.pop("committer", ROBOT)},
-                  "parents": [{"sha": BASE}], "commit": {"committer": {"date": il_y_a(1)}}}
+                  "parents": [{"sha": BASE}], "commit": {"author": {"email": "r@r"}, "committer": {"email": "r@r", "date": il_y_a(1)}}}
         p = {"number": 7, "mergeable": True, "draft": False, "user": {"login": ROBOT}, "labels": [],
              "auto_merge": None, "head": {"sha": TETE}, "body": marque(versions={"a": "1"}, essais=2, relances=1), **k}
         self.reponses |= {"/pulls?state=open": [p], "/pulls/7/commits": [commit], "/pulls/7": p}
@@ -105,6 +105,17 @@ class TestDepot(unittest.TestCase):
             with self.subTest(k):
                 self.ouvrir(**k)
                 self.assertTrue(self.depot.pr().humaine)
+
+    def test_commits_a_l_adresse_propre_du_depot(self):
+        self.run_(TETE, "pull_request", "success")
+        self.ouvrir()
+        commit = self.reponses["/pulls/7/commits"][0]
+        commit["author"] = commit["committer"] = None
+        self.assertTrue(self.depot.pr().humaine)
+        self.depot.courriel = "r@r"
+        self.assertFalse(self.depot.pr().humaine)
+        commit["commit"]["committer"]["email"] = "quelqu-un@x"
+        self.assertTrue(self.depot.pr().humaine)
 
     def test_fusion_automatique_activee_par_un_humain(self):
         self.run_(TETE, "pull_request", "success")

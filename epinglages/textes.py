@@ -13,7 +13,7 @@ FR = {
              "L'issue se ferme seule quand la source est à jour.",
     "bloque": "Épinglage bloqué : {source} {version}",
     "ci": "La version [{version}]({lien}) de `{source}`, seule dans la PR #{pr}, laisse la CI rouge à chaque "
-          "essai, alors que celle de `main` est verte.",
+          "essai, sans que `main` soit en cause.",
     "refuse": "Épinglage refusé : {source} {version}",
     "refus": "La PR #{pr}, qui épinglait `{source}` {version}, a été fermée sans être fusionnée. Pour reprendre "
              "cette version seulement, fermer cette issue.",
@@ -47,8 +47,8 @@ EN = {
              "same version is tried again. A newer version is tried right away. This issue closes itself once the "
              "source is up to date.",
     "bloque": "Pin blocked: {source} {version}",
-    "ci": "Version [{version}]({lien}) of `{source}`, alone in PR #{pr}, turns CI red on every attempt while CI is "
-          "green on the default branch.",
+    "ci": "Version [{version}]({lien}) of `{source}`, alone in PR #{pr}, turns CI red on every attempt, and the "
+          "default branch is not to blame.",
     "refuse": "Pin rejected: {source} {version}",
     "refus": "PR #{pr}, which pinned `{source}` {version}, was closed without being merged. To accept only this "
              "version again, close this issue.",

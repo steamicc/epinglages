@@ -74,10 +74,11 @@ def etat_ci(checks, exiges):
 
 
 class Depot:
-    def __init__(self, nom, exiges, robot):
+    def __init__(self, nom, exiges, robot, courriel=None):
         """exiges : {nom du check: fichier du workflow qui le produit}. Le nom seul ne suffit pas :
-        deux workflows peuvent avoir chacun leur job « build »."""
-        self.nom, self.exiges, self.robot = nom, exiges, robot
+        deux workflows peuvent avoir chacun leur job « build ». courriel : adresse des commits du
+        robot, si ce n'est pas celle de son compte ; GitHub ne sait alors pas de qui ils sont."""
+        self.nom, self.exiges, self.robot, self.courriel = nom, exiges, robot, courriel
 
     def ci(self, sha, evenement):
         """(état, dernier run de chaque workflow exigé) pour ce commit."""
@@ -126,7 +127,8 @@ class Depot:
         lu = lire_marque(p["body"])
         commits = api(f"repos/{self.nom}/pulls/{numero}/commits?per_page=100")
         # Un commit du robot repris par un humain (amend, rebase) garde son auteur, pas son committer.
-        mains = {(c[role] or {}).get("login") for c in commits for role in ("author", "committer")}
+        mains = {self.robot if self.courriel and c["commit"][role]["email"] == self.courriel
+                 else (c[role] or {}).get("login") for c in commits for role in ("author", "committer")}
         humaine = (
             p["draft"]
             or p["user"]["login"] != self.robot

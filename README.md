@@ -44,7 +44,8 @@ sans attendre, et l'issue se ferme seule quand la source est à jour.
   `preparer`, un job `publier`.
 - `.github/epinglages.json` : `titre` (avec `{resume}`), `checks` exigés (`{"nom": "workflow.yml"}`),
   `sources`. Facultatifs : `preparation`, commande lancée avant d'écrire, par exemple `npm ci` ;
-  `langue` des PR et des issues (`fr` ou `en`) ; `signature`, pour une ligne `Signed-off-by`.
+  `langue` des PR et des issues (`fr` ou `en`) ; `signature`, pour une ligne `Signed-off-by` ;
+  `identite` (`nom`, `courriel`) des commits, si le dépôt en impose une.
 - Un ruleset qui exige ces checks sans que la GitHub App puisse le contourner : sinon l'action
   refuse d'activer la fusion automatique.
 
