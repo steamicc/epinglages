@@ -1,0 +1,55 @@
+name: Épinglages
+description: Tient à jour les versions épinglées du dépôt, dans une seule PR fusionnée automatiquement.
+inputs:
+  app-id:
+    description: Identifiant de la GitHub App de l'organisation.
+    required: true
+  app-secret:
+    description: Clé privée de la GitHub App.
+    required: true
+  robot:
+    description: Nom (slug) de la GitHub App.
+    default: semantic-release-updater
+  essai:
+    description: « true » pour afficher la décision sans rien écrire sur GitHub.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # Télécharge des fichiers et lance des commandes : jeton en lecture seule.
+    - name: Prépare
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ROBOT: ${{ inputs.robot }}
+        HUSKY: "0"
+        PYTHONPATH: ${{ github.action_path }}
+        PLAN: ${{ runner.temp }}/plan-epinglages.json
+      run: python3 -m epinglages preparer "$PLAN"
+    - name: Affiche le plan (essai)
+      if: inputs.essai == 'true'
+      shell: bash
+      env:
+        PLAN: ${{ runner.temp }}/plan-epinglages.json
+      run: jq . "$PLAN"
+    - name: Crée le jeton de la GitHub App
+      id: app
+      if: inputs.essai != 'true'
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-secret }}
+        permission-actions: write
+        permission-contents: write
+        permission-issues: write
+        permission-pull-requests: write
+        permission-workflows: write
+    - name: Publie
+      if: inputs.essai != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        ROBOT: ${{ inputs.robot }}
+        PYTHONPATH: ${{ github.action_path }}
+        PLAN: ${{ runner.temp }}/plan-epinglages.json
+      run: python3 -m epinglages publier "$PLAN"
