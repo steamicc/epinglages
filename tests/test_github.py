@@ -31,13 +31,13 @@ class TestDepot(unittest.TestCase):
         self.assertTrue(trouves, f"requête inattendue : {chemin}")
         return trouves[0]
 
-    def run_(self, sha, evenement, conclusion, *, suite=1, statut="completed", tentative=1, debut=1, autres=()):
+    def run_(self, sha, evenement, conclusion, *, suite=1, statut="completed", tentative=1, debut=1, autres=(), age=1):
         self.reponses[f"/actions/workflows/build.yml/runs?head_sha={sha}&event={evenement}"] = {"workflow_runs": [
             {"id": 10, "check_suite_id": suite, "status": statut, "conclusion": conclusion, "run_attempt": tentative,
-             "updated_at": il_y_a(debut - 0.1), "run_started_at": il_y_a(debut)}]}
-        self.reponses[f"/commits/{sha}/check-runs"] = {"check_runs": [
-            {"id": i, "name": "build", "status": "completed", "conclusion": c, "check_suite": {"id": n}}
-            for i, (n, c) in enumerate([(suite, conclusion), *autres])]}
+             "updated_at": il_y_a(debut - 0.1), "run_started_at": il_y_a(debut), "created_at": il_y_a(age)}]}
+        for i, (n, c) in enumerate([(suite, conclusion), *autres]):
+            self.reponses[f"/check-suites/{n}/check-runs"] = {"check_runs": [
+                {"id": i, "name": "build", "status": "completed", "conclusion": c, "check_suite": {"id": n}}]}
 
     def ouvrir(self, **k):
         commit = {"author": {"login": ROBOT}, "committer": {"login": k.pop("committer", ROBOT)},
@@ -68,6 +68,16 @@ class TestDepot(unittest.TestCase):
         self.assertEqual(self.depot.main(pr, BASE).ci, "attente")
         self.reponses = {"/actions/workflows/build.yml/runs": {"workflow_runs": []}}
         self.assertEqual(self.depot.main(pr, BASE).ci, "absent")
+
+    def test_main_qui_ne_peut_plus_etre_relance(self):
+        pr = PR(7, TETE, {}, "rouge", base=BASE, ci_finie=il_y_a(2))
+        for k in ({"age": 24 * 31}, {"tentative": 50}):
+            self.run_(BASE, "push", "success", debut=9, **k)
+            self.assertTrue(self.depot.main(pr, BASE).temoin)
+            self.run_(BASE, "push", "failure", debut=9, **k)
+            self.assertEqual(self.depot.main(pr, BASE).tentatives, 3)
+            self.depot.relancer(BASE)
+            self.assertEqual(self.ecrits, [])
 
     def test_ci_annulee_n_est_pas_rouge(self):
         for conclusion, attendu in (("cancelled", "annule"), ("startup_failure", "annule"),

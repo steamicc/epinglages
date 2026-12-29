@@ -17,6 +17,9 @@ Une panne n'accuse aucune version. Si `main` est rouge aussi, l'action essaie to
 ensemble (l'une peut le réparer), puis relance la CI de `main`. Une CI annulée ou jamais lancée est
 refaite. Une panne qui dure ouvre une issue, fermée seule quand la CI répond.
 
+Une version bloquée pendant que d'autres étaient en retard est réessayée une fois, quand elles ont
+toutes avancé : elle pouvait avoir besoin de l'une d'elles.
+
 Une release publiée depuis plus de trois jours sans son fichier ouvre aussi une issue.
 
 Rien n'est mémorisé hors de la PR et des issues : un passage manqué ou répété est sans effet.
