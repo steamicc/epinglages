@@ -240,7 +240,7 @@ class Depot:
 
     def debloquer(self, numero, raison):
         api(f"repos/{self.nom}/issues/{numero}/comments", methode="POST",
-            body=f"{raison} : issue fermée par le robot.")
+            body=raison)
         api(f"repos/{self.nom}/issues/{numero}", methode="PATCH", state="closed")
 
     def relancer(self, sha):
