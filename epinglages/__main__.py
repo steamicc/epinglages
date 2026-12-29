@@ -15,7 +15,8 @@ def main():
     etape, chemin = sys.argv[1:]
     conf = json.loads(Path(".github/epinglages.json").read_text())
     nom, slug = os.environ["GITHUB_REPOSITORY"], os.environ["ROBOT"]
-    depot, distant = Depot(nom, conf["checks"], f"{slug}[bot]"), f"https://github.com/{nom}.git"
+    depot, distant = Depot(
+        nom, conf["checks"], f"{slug}[bot]", conf.get("identite", {}).get("courriel")), f"https://github.com/{nom}.git"
     if etape == "preparer":
         with tempfile.TemporaryDirectory() as t:
             plan = preparer(os.getcwd(), conf, depot, distant, t)
@@ -26,7 +27,10 @@ def main():
         return
     if etape != "publier":
         sys.exit(__doc__)
-    identite = f"{slug}[bot]", f"{api(f'users/{slug}%5Bbot%5D')['id']}+{slug}[bot]@users.noreply.github.com"
+    if propre := conf.get("identite"):
+        identite = propre["nom"], propre["courriel"]
+    else:
+        identite = f"{slug}[bot]", f"{api(f'users/{slug}%5Bbot%5D')['id']}+{slug}[bot]@users.noreply.github.com"
     # Le jeton passe par l'environnement de git : ni argument de commande, ni .git/config.
     secret = base64.b64encode(f"x-access-token:{os.environ['GH_TOKEN']}".encode()).decode()
     print(f"::add-mask::{secret}")

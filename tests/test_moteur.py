@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from epinglages import sources
 from epinglages.decision import PR, Main
 from epinglages.github import BRANCHE, lire_marque
 from epinglages.moteur import preparer, publier, titre_du_lot
+from epinglages.textes import LANGUES
 
 
 class FauxDepot:
@@ -55,6 +57,7 @@ class FauxDepot:
         return dict(self.bloc)
 
     def bloquer(self, source, version, genre, titre, corps, attend=None):
+        self.corps = titre, corps
         self.bloc[source] = (len(self.bloc) + 100, version, genre, attend or {})
 
     def debloquer(self, numero, raison):
@@ -137,6 +140,22 @@ class TestPassages(unittest.TestCase):
         self.assertEqual(titre, "chore(configs): 2 versions (a, c)")
         self.assertIn("note a", corps)
         self.assertEqual(self.depot.fusions, [1])
+
+    def test_depot_en_anglais_et_commit_signe(self):
+        self.conf |= {"langue": "en", "signature": True}
+        self.conf["sources"]["b"]["appliquer"] = "echo {raison}; exit 3"
+        self.passage(a="2", b="2")
+        self.assertIn("Upstream versions to pin.", self.depot.ouverte[1])
+        self.assertTrue(self.sh(self.distant, "git", "log", "-1", "--format=%B", BRANCHE).endswith(
+            "- a: 1 -> 2\n\nSigned-off-by: r[bot] <r@r>"))
+        titre, corps = self.depot.corps
+        self.assertEqual(titre, "Pin blocked: b 2")
+        self.assertIn("{raison}", corps)
+        self.assertIn("To unblock", corps)
+
+    def test_memes_textes_dans_les_deux_langues(self):
+        champs = [{k: set(re.findall(r"{(\w+)}", v)) for k, v in t.items()} for t in LANGUES.values()]
+        self.assertEqual(champs[0], champs[1])
 
     def test_rien_a_faire_et_ci_en_cours(self):
         self.assertEqual(self.passage()["genre"], "rien")

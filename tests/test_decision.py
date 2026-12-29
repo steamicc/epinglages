@@ -94,7 +94,8 @@ class TestDecider(unittest.TestCase):
         self.assertEqual((a.genre, a.bloquer), ("rien", {"a": "1"}))
 
     def test_depot_sans_ci_sur_main(self):
-        self.assertEqual(decider({"a": "1"}, {}, pr({"a": "1"}, essais=2), Main("absent")).bloquer, {"a": "1"})
+        self.assertEqual(decider({"a": "1"}, {}, pr({"a": "1"}, essais=2), Main("absent")).essais, 3)
+        self.assertEqual(decider({"a": "1"}, {}, pr({"a": "1"}, essais=3), Main("absent")).bloquer, {"a": "1"})
 
     def test_seule_mais_depassee_laisse_passer_les_autres(self):
         a = decider({"a": "2"}, {}, pr({"a": "1"}, essais=2), VERT)
