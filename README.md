@@ -52,7 +52,7 @@ sans attendre, et l'issue se ferme seule quand la source est à jour.
 | Type | Champs |
 | --- | --- |
 | `release` | `depot`, `fichier` ; facultatifs : `archive`, `cle` (défaut `version`), `prefixe` du tag, `exige` (fichiers joints attendus), `identique_si` (fichier de l'archive qui dit si elle a changé) |
-| `npm` | `depot`, `workflow` (provenance exigée), `paquets` (montés ensemble) |
+| `npm` | `depot`, `workflow` (provenance exigée), `paquets` (montés ensemble) ; facultatif : `dossier` du `package.json` (défaut : la racine) |
 | `commande` | `verifier` (écrit `{"ancienne": …, "nouvelle": …}`), `appliquer` ; facultatif : `lien` |
 
 `apres`, pour tous les types, est une commande lancée une fois la version écrite. Un code de sortie
