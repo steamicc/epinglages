@@ -1,0 +1,37 @@
+name: Épinglages, publication
+description: Pousse la PR préparée, active sa fusion et tient les issues, avec le jeton de la GitHub App.
+inputs:
+  app-id:
+    description: Identifiant de la GitHub App de l'organisation.
+    required: true
+  app-secret:
+    description: Clé privée de la GitHub App.
+    required: true
+  robot:
+    description: Nom (slug) de la GitHub App.
+    default: semantic-release-updater
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: epinglages
+        path: ${{ runner.temp }}/epinglages
+    # Sans le droit « workflows » : GitHub refuserait lui aussi une poussée qui en modifie un.
+    - name: Crée le jeton de la GitHub App
+      id: app
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-secret }}
+        permission-actions: write
+        permission-contents: write
+        permission-issues: write
+        permission-pull-requests: write
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        ROBOT: ${{ inputs.robot }}
+        PYTHONPATH: ${{ github.action_path }}/..
+        PLAN: ${{ runner.temp }}/epinglages/plan.json
+      run: python3 -P -m epinglages publier "$PLAN"

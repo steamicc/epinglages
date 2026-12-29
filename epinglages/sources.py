@@ -5,6 +5,8 @@ Trois types, déclarés dans .github/epinglages.json :
 - npm      : paquets montés ensemble, avec contrôle de la provenance ;
 - commande : le dépôt fournit `verifier` (écrit {"ancienne", "nouvelle"} en JSON) et `appliquer`.
 
+Une release publiée depuis plus de trois jours sans son fichier est signalée par une issue.
+
 `apres` (facultatif, tous types) est une commande lancée une fois la version écrite. Elle reçoit
 EPINGLAGE_SOURCE, EPINGLAGE_ANCIENNE, EPINGLAGE_VERSION, EPINGLAGE_FICHIER (l'archive téléchargée)
 et EPINGLAGE_NOTE (un fichier : son texte va dans la PR).
@@ -18,9 +20,12 @@ import re
 import subprocess
 import time
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 VERSION = re.compile(r"^v?\d+(\.\d+)+$|^\d{4}-\d{2}-\d{2}\.\d+$")
+LISIBLE = re.compile(r"[\w.+-]{1,60}")
+DELAI_ARCHIVE = timedelta(days=3)
 
 
 class Echec(Exception):
@@ -56,7 +61,7 @@ class Source:
         self.nom, self.conf = nom, conf
         self.racine, self.temporaire = Path(racine), Path(temporaire) / nom
         self.ancienne = self.nouvelle = ""
-        self.fichier = ""
+        self.fichier = self.incomplete = ""
 
     @property
     def lien(self):
@@ -77,16 +82,14 @@ class Source:
     def appliquer(self):
         """Écrit la nouvelle version ; rend la note à mettre dans la PR."""
         self.temporaire.mkdir(parents=True, exist_ok=True)
-        self.ecrire()
-        if "apres" not in self.conf:
-            return ""
         note = self.temporaire / "note.md"
         note.write_text("")
-        lancer(self.conf["apres"], dossier=self.racine, env={
-            "EPINGLAGE_SOURCE": self.nom, "EPINGLAGE_ANCIENNE": self.ancienne,
-            "EPINGLAGE_VERSION": self.nouvelle, "EPINGLAGE_FICHIER": str(self.fichier),
-            "EPINGLAGE_NOTE": str(note),
-        })
+        self.env = {"EPINGLAGE_SOURCE": self.nom, "EPINGLAGE_ANCIENNE": self.ancienne,
+                    "EPINGLAGE_VERSION": self.nouvelle, "EPINGLAGE_NOTE": str(note)}
+        self.ecrire()
+        if "apres" in self.conf:
+            lancer(self.conf["apres"], dossier=self.racine,
+                   env={**self.env, "EPINGLAGE_FICHIER": str(self.fichier)})
         return note.read_text().strip()
 
 
@@ -109,7 +112,7 @@ class Release(Source):
             liste = json.loads(lancer(["gh", "api", f"repos/{depot}/releases?per_page=100"], reprises=3))
         else:
             liste = [json.loads(lancer(["gh", "api", f"repos/{depot}/releases/latest"], reprises=3))]
-        complete = []
+        complete, incompletes = [], []
         for r in liste:
             version = r["tag_name"].removeprefix(self.prefixe)
             if r["draft"] or r["prerelease"] or not r["tag_name"].startswith(self.prefixe):
@@ -122,6 +125,14 @@ class Release(Source):
                 attendus.append(self.conf["archive"].replace("{version}", version))
             if all(any(re.fullmatch(a.replace(".", r"\.").replace("*", ".*"), n) for n in noms) for a in attendus):
                 complete.append((cle(version), version, noms))
+            else:
+                incompletes.append((cle(version), version, r["published_at"]))
+        # La plus ancienne release incomplète depuis la dernière complète.
+        for c, version, date in sorted(incompletes):
+            if c > max((x[0] for x in complete), default=cle(self.ancienne)):
+                if datetime.now(UTC) - datetime.fromisoformat(date) > DELAI_ARCHIVE:
+                    self.incomplete = version
+                break
         if not complete:
             self.nouvelle = ""  # Release pas encore complète : au passage suivant.
             return
@@ -214,14 +225,16 @@ class Commande(Source):
     def lire(self):
         lu = json.loads(lancer(self.conf["verifier"], dossier=self.racine, reprises=2) or "{}")
         self.ancienne, self.nouvelle = lu.get("ancienne", ""), lu.get("nouvelle", "")
+        for v in filter(None, (self.ancienne, self.nouvelle)):
+            if not isinstance(v, str) or not LISIBLE.fullmatch(v):
+                raise Echec(f"{self.conf['verifier']} : version « {str(v)[:200]} » illisible")
 
     def en_retard(self):
         self.lire()
         return bool(self.nouvelle) and self.nouvelle != self.ancienne
 
     def ecrire(self):
-        lancer(self.conf["appliquer"], dossier=self.racine, reprises=1, env={
-            "EPINGLAGE_ANCIENNE": self.ancienne, "EPINGLAGE_VERSION": self.nouvelle})
+        lancer(self.conf["appliquer"], dossier=self.racine, reprises=1, env=self.env)
 
 
 TYPES = {"release": Release, "npm": Npm, "commande": Commande}

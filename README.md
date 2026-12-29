@@ -10,10 +10,14 @@ fusionnée seule quand la CI est verte, sans suivi humain.
 3. CI en cours : elle attend. Les versions parues entre-temps partent dans la PR suivante.
 4. CI verte : GitHub fusionne.
 5. CI rouge : elle refait la PR avec la moitié des versions, jusqu'à isoler celle qui casse. Seule
-   et rouge deux fois de suite, cette version est bloquée par une issue `epinglage-bloque`. Les
-   autres passent.
+   et rouge deux fois, puis encore après une relance réussie de la CI de `main`, cette version est
+   bloquée par une issue `epinglage-bloque`. Les autres passent.
 
-Si `main` est rouge aussi, aucune version n'est bloquée : l'action relance la CI de `main`.
+Une panne n'accuse aucune version. Si `main` est rouge aussi, l'action essaie toutes les versions
+ensemble (l'une peut le réparer), puis relance la CI de `main`. Une CI annulée ou jamais lancée est
+refaite. Une panne qui dure ouvre une issue, fermée seule quand la CI répond.
+
+Une release publiée depuis plus de trois jours sans son fichier ouvre aussi une issue.
 
 Rien n'est mémorisé hors de la PR et des issues : un passage manqué ou répété est sans effet.
 
@@ -23,14 +27,20 @@ L'issue donne la version en cause. Corriger le dépôt, puis fermer l'issue (ou 
 dans la PR de correction) : la même version est réessayée. Une version plus récente est essayée
 sans attendre, et l'issue se ferme seule quand la source est à jour.
 
-Pour garder la main sur la PR : l'étiquette `garder-ouverte`, un commit ajouté ou le brouillon
-suffisent. L'action n'y touche plus.
+## Garder la main
+
+- Reprendre la PR : l'étiquette `garder-ouverte`, un commit ajouté ou le brouillon. L'action retire
+  la fusion automatique et n'y touche plus.
+- Refuser des versions : fermer la PR. Une issue s'ouvre pour chacune ; fermer celles des versions à
+  reprendre quand même. Les versions suivantes sont proposées normalement.
 
 ## Installer
 
 - Un workflow, sur le modèle de `epinglages.yml` dans
-  [wiki_steami](https://github.com/steamicc/wiki_steami/tree/main/.github/workflows).
-- `.github/epinglages.json` : `titre` (avec `{resume}`), `checks` exigés, et `sources`.
+  [wiki_steami](https://github.com/steamicc/wiki_steami/tree/main/.github/workflows) : un job
+  `preparer`, un job `publier`.
+- `.github/epinglages.json` : `titre` (avec `{resume}`), `checks` exigés (`{"nom": "workflow.yml"}`),
+  `sources`, et `preparation` (facultatif), commande lancée avant d'écrire, par exemple `npm ci`.
 - Un ruleset qui exige ces checks sans que la GitHub App puisse le contourner : sinon l'action
   refuse d'activer la fusion automatique.
 
@@ -45,9 +55,11 @@ non nul laisse la source à son ancienne version et ouvre une issue.
 
 ## Sécurité
 
-`preparer` télécharge des fichiers et lance des commandes avec un jeton en lecture seule. Le jeton
-de l'App n'est créé qu'ensuite, pour `publier`, qui n'exécute rien de téléchargé et n'écrit jamais ce
-jeton dans `.git/config`. Les archives sont comparées à l'empreinte publiée par GitHub.
+`preparer` télécharge des fichiers et lance des commandes, avec un jeton en lecture seule. `publier`
+tourne sur une autre machine, avec le jeton de l'App : il ne reçoit qu'un correctif, refait lui-même
+le commit sur `main`, refuse toute modification de `.github/` et n'exécute rien de téléchargé. Le
+reste du correctif est jugé par la CI, comme toute PR. Les archives sont comparées à l'empreinte
+publiée par GitHub, et les paquets npm à leur provenance.
 
 ## Essayer
 
@@ -55,4 +67,4 @@ jeton dans `.git/config`. Les archives sont comparées à l'empreinte publiée p
 python3 -m unittest
 ```
 
-L'entrée `essai: "true"` affiche la décision sans rien écrire sur GitHub.
+`preparer` seul affiche la décision sans rien écrire sur GitHub.

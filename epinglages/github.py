@@ -6,11 +6,14 @@ import subprocess
 import time
 from datetime import UTC, datetime
 
-from .decision import PR
+from .decision import PR, Main
 
 BRANCHE = "chore/epinglages"
 ETIQUETTE = "epinglage-bloque"
+REFUSEE = "epinglage-refuse"
+ALERTE = "*"  # source fictive de l'issue qui signale une panne de CI
 CI_MAX_HEURES = 3
+MAIN_REPOS_HEURES = 6
 MARQUE = re.compile(r"<!-- epinglages (\{.*?\}) -->")
 
 
@@ -45,24 +48,62 @@ def api(chemin, **champs):
     return json.loads(sortie) if sortie.strip() else None
 
 
-def etat_ci(runs, exiges):
-    """« rouge » dès qu'un check exigé a échoué, « vert » s'ils sont tous passés."""
-    etats = []
+def heures(date):
+    return (datetime.now(UTC) - datetime.fromisoformat(date)).total_seconds() / 3600
+
+
+def etat_ci(checks, exiges):
+    """« rouge » dès qu'un check exigé a échoué, « vert » s'ils sont tous passés, « annule » si l'un
+    d'eux est fini sans verdict."""
+    etats = set()
     for nom in exiges:
-        siens = [r for r in runs if r["name"] == nom]
-        if not siens or (dernier := max(siens, key=lambda r: r["id"]))["status"] != "completed":
-            etats.append("attente")
+        siens = [c for c in checks if c["name"] == nom]
+        if not siens or (dernier := max(siens, key=lambda c: c["id"]))["status"] != "completed":
+            etats.add("attente")
+        elif dernier["conclusion"] in ("success", "neutral", "skipped"):
+            etats.add("vert")
         else:
-            etats.append("vert" if dernier["conclusion"] in ("success", "neutral", "skipped") else "rouge")
-    return "rouge" if "rouge" in etats else "attente" if "attente" in etats else "vert"
+            etats.add("rouge" if dernier["conclusion"] in ("failure", "timed_out") else "annule")
+    return next((e for e in ("rouge", "attente", "annule") if e in etats), "vert")
 
 
 class Depot:
     def __init__(self, nom, exiges, robot):
+        """exiges : {nom du check: fichier du workflow qui le produit}. Le nom seul ne suffit pas :
+        deux workflows peuvent avoir chacun leur job « build »."""
         self.nom, self.exiges, self.robot = nom, exiges, robot
 
-    def checks(self, sha):
-        return api(f"repos/{self.nom}/commits/{sha}/check-runs?per_page=100")["check_runs"]
+    def ci(self, sha, evenement):
+        """(état, dernier run de chaque workflow exigé) pour ce commit."""
+        runs = {}
+        for w in sorted(set(self.exiges.values())):
+            lus = api(f"repos/{self.nom}/actions/workflows/{w}/runs?head_sha={sha}&event={evenement}&per_page=20")
+            if lus["workflow_runs"]:
+                runs[w] = max(lus["workflow_runs"], key=lambda r: r["id"])
+        if not runs:
+            return "absent", []
+        suites = {r["check_suite_id"] for r in runs.values()}
+        checks = [c for c in api(f"repos/{self.nom}/commits/{sha}/check-runs?per_page=100")["check_runs"]
+                  if c["check_suite"]["id"] in suites]
+        etats = set()
+        for w in set(self.exiges.values()):
+            if w not in runs:
+                # Sur main, un workflow réservé aux PR n'a pas de run ; sur une PR, il va venir.
+                etats.add("vert" if evenement == "push" else "attente")
+                continue
+            etat = etat_ci([c for c in checks if c["check_suite"]["id"] == runs[w]["check_suite_id"]],
+                           [n for n, f in self.exiges.items() if f == w])
+            if runs[w]["status"] != "completed":
+                # Un check déjà rouge suffit, sauf si c'est celui d'avant une relance.
+                etat = "rouge" if etat == "rouge" and runs[w]["run_attempt"] == 1 else "attente"
+            elif etat == "attente":
+                etat = "annule"  # run fini sans avoir lancé ce job
+            etats.add(etat)
+        return next((e for e in ("rouge", "attente", "annule") if e in etats), "vert"), list(runs.values())
+
+    def tete_main(self):
+        branche = api(f"repos/{self.nom}")["default_branch"]
+        return api(f"repos/{self.nom}/commits/{branche}")["sha"]
 
     def pr(self):
         org = self.nom.split("/")[0]
@@ -77,25 +118,48 @@ class Depot:
             time.sleep(5)
         lu = lire_marque(p["body"])
         commits = api(f"repos/{self.nom}/pulls/{numero}/commits?per_page=100")
+        # Un commit du robot repris par un humain (amend, rebase) garde son auteur, pas son committer.
+        mains = {(c[role] or {}).get("login") for c in commits for role in ("author", "committer")}
         humaine = (
             p["draft"]
             or p["user"]["login"] != self.robot
             or not lu.get("versions")
             or any(e["name"] == "garder-ouverte" for e in p["labels"])
-            or any((c["author"] or {}).get("login") != self.robot for c in commits)
+            or mains != {self.robot}
         )
+        auto = ((p["auto_merge"] or {}).get("enabled_by") or {}).get("login") == self.robot
         tete = p["head"]["sha"]
-        date = datetime.fromisoformat(commits[-1]["commit"]["committer"]["date"])
-        heures = (datetime.now(UTC) - date).total_seconds() / 3600
-        return PR(numero, tete, lu.get("versions", {}), etat_ci(self.checks(tete), self.exiges),
-                  lu.get("essais", 1), p["mergeable"] is False, humaine, heures > CI_MAX_HEURES)
+        etat, runs = self.ci(tete, "pull_request")
+        return PR(numero, tete, lu.get("versions", {}), "attente" if etat == "absent" else etat,
+                  essais=lu.get("essais", 1), relances=lu.get("relances", 0), douteux=lu.get("douteux", False),
+                  conflit=p["mergeable"] is False, humaine=humaine, auto=auto,
+                  perimee=heures(commits[-1]["commit"]["committer"]["date"]) > CI_MAX_HEURES,
+                  base=commits[0]["parents"][0]["sha"], ci_finie=max((r["updated_at"] for r in runs), default=""))
 
-    def main_rouge(self, sha):
-        """main n'a pas toujours de CI : sans check, rien ne dit qu'il est rouge."""
-        return etat_ci(self.checks(sha), self.exiges) == "rouge"
+    def main(self, pr, tete):
+        """La CI de main au commit d'où part la PR ; tete : dernier commit de main."""
+        etat, runs = self.ci(pr.base, "push")
+        if not runs:
+            return Main(avance=pr.base != tete)
+        return Main(etat, max(r["run_attempt"] for r in runs), pr.base != tete,
+                    all(r["run_started_at"] > pr.ci_finie for r in runs),
+                    min(heures(r["updated_at"]) for r in runs) > MAIN_REPOS_HEURES)
+
+    def refusee(self):
+        """(numéro, versions) de la dernière PR du moteur si un humain l'a fermée sans la fusionner."""
+        org = self.nom.split("/")[0]
+        fermees = api(f"repos/{self.nom}/pulls?state=closed&head={org}:{BRANCHE}&sort=created&direction=desc&per_page=1")
+        if not fermees or fermees[0]["merged_at"] or fermees[0]["user"]["login"] != self.robot:
+            return None
+        p = api(f"repos/{self.nom}/issues/{fermees[0]['number']}")
+        versions = lire_marque(p["body"]).get("versions")
+        if (not versions or (p["closed_by"] or {}).get("login") == self.robot
+                or any(e["name"] == REFUSEE for e in p["labels"])):
+            return None
+        return p["number"], versions
 
     def issues(self):
-        """{source: (numéro, version, genre)} des issues de blocage ouvertes par le robot."""
+        """{source: (numéro, version, genre)} des issues ouvertes par le robot."""
         trouvees = {}
         for i in api(f"repos/{self.nom}/issues?state=open&labels={ETIQUETTE}&per_page=100"):
             lu = lire_marque(i["body"])
@@ -130,32 +194,48 @@ class Depot:
         return api(f"repos/{self.nom}/pulls", methode="POST", title=titre, body=corps,
                    head=BRANCHE, base=branche)["number"]
 
+    def laisser(self, numero):
+        gh("pr", "merge", str(numero), "-R", self.nom, "--disable-auto")
+
+    def douter(self, numero):
+        """Note dans la PR que main est rouge : son propre rouge ne compte pas."""
+        corps = api(f"repos/{self.nom}/pulls/{numero}")["body"]
+        lu = lire_marque(corps) | {"douteux": True}
+        api(f"repos/{self.nom}/pulls/{numero}", methode="PATCH", body=MARQUE.sub(lambda _: marque(**lu), corps))
+
     def fermer_pr(self, numero, raison):
         api(f"repos/{self.nom}/issues/{numero}/comments", methode="POST", body=raison)
         api(f"repos/{self.nom}/pulls/{numero}", methode="PATCH", state="closed")
 
-    def bloquer(self, source, version, genre, corps):
+    def noter_refus(self, numero):
+        self.etiquette(REFUSEE, "PR d'épinglage refusée : ses versions sont bloquées")
+        api(f"repos/{self.nom}/issues/{numero}/labels", methode="POST", labels=[REFUSEE])
+
+    def etiquette(self, nom, description):
+        try:
+            api(f"repos/{self.nom}/labels", methode="POST", name=nom, color="d93f0b", description=description)
+        except RuntimeError as e:
+            if "already_exists" not in str(e) and "422" not in str(e):
+                raise
+
+    def bloquer(self, source, version, genre, titre, corps):
         corps += "\n\n" + marque(source=source, version=version, genre=genre)
-        titre = f"Épinglage bloqué : {source} {version}"
         existante = self.issues().get(source)
         if existante:
             if existante[1:] != (version, genre):
                 api(f"repos/{self.nom}/issues/{existante[0]}", methode="PATCH", title=titre, body=corps)
             return
-        try:
-            api(f"repos/{self.nom}/labels", methode="POST", name=ETIQUETTE, color="d93f0b",
-                description="Version amont qui casse la CI")
-        except RuntimeError as e:
-            if "already_exists" not in str(e) and "422" not in str(e):
-                raise
+        self.etiquette(ETIQUETTE, "Épinglage qui demande une correction")
         api(f"repos/{self.nom}/issues", methode="POST", title=titre, body=corps, labels=[ETIQUETTE])
 
-    def debloquer(self, source, numero):
+    def debloquer(self, numero, raison):
         api(f"repos/{self.nom}/issues/{numero}/comments", methode="POST",
-            body=f"`{source}` est à jour : issue fermée par le robot.")
+            body=f"{raison} : issue fermée par le robot.")
         api(f"repos/{self.nom}/issues/{numero}", methode="PATCH", state="closed")
 
-    def relancer(self, sha, max_essais=3):
-        for r in api(f"repos/{self.nom}/actions/runs?head_sha={sha}&event=push&per_page=50")["workflow_runs"]:
-            if r["conclusion"] in ("failure", "timed_out", "cancelled") and r["run_attempt"] < max_essais:
-                api(f"repos/{self.nom}/actions/runs/{r['id']}/rerun-failed-jobs", methode="POST")
+    def relancer(self, sha):
+        """Relance la CI de main sur ce commit : les jobs en échec, ou tout si elle était verte."""
+        for r in self.ci(sha, "push")[1]:
+            if r["status"] == "completed":
+                quoi = "rerun" if r["conclusion"] == "success" else "rerun-failed-jobs"
+                api(f"repos/{self.nom}/actions/runs/{r['id']}/{quoi}", methode="POST")

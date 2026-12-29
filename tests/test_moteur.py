@@ -1,42 +1,64 @@
 """Passages complets sur un vrai dépôt git, avec un GitHub en mémoire."""
 
+import base64
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from epinglages.decision import PR
+from epinglages import sources
+from epinglages.decision import PR, Main
 from epinglages.github import BRANCHE, lire_marque
-from epinglages.moteur import preparer, publier
+from epinglages.moteur import preparer, publier, titre_du_lot
 
 
 class FauxDepot:
     def __init__(self, distant):
         self.distant, self.ouverte, self.ci, self.bloc, self.fusions = distant, None, "attente", {}, []
-        self.rouge_main, self.relances, self.numero = False, 0, 0
+        self.etat_main, self.relances, self.numero = Main("vert", temoin=True), 0, 0
+        self.humaine = self.auto = False
+        self.fermee, self.notees, self.laissees = None, [], []
 
-    def _tete(self):
-        return subprocess.run(["git", "rev-parse", BRANCHE], cwd=self.distant, capture_output=True,
-                              text=True, check=True).stdout.strip()
+    def _git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.distant, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def tete_main(self):
+        return self._git("rev-parse", "main")
 
     def pr(self):
         if not self.ouverte:
             return None
         lu = lire_marque(self.ouverte[1])
-        return PR(self.numero, self._tete(), lu["versions"], self.ci, lu["essais"])
+        return PR(self.numero, self._git("rev-parse", BRANCHE), lu["versions"], self.ci, lu["essais"],
+                  lu["relances"], lu.get("douteux", False), humaine=self.humaine, auto=self.auto,
+                  base=self._git("rev-parse", f"{BRANCHE}^"))
 
-    def main_rouge(self, sha):
-        return self.rouge_main
+    def refusee(self):
+        return None if self.fermee is None or self.fermee[0] in self.notees else self.fermee
+
+    def noter_refus(self, numero):
+        self.notees.append(numero)
+
+    def laisser(self, numero):
+        self.laissees.append(numero)
+
+    def douter(self, numero):
+        titre, corps = self.ouverte
+        self.ouverte = titre, corps.replace('"relances"', '"douteux": true, "relances"')
+
+    def main(self, pr, tete):
+        return self.etat_main
 
     def issues(self):
         return dict(self.bloc)
 
-    def bloquer(self, source, version, genre, corps):
+    def bloquer(self, source, version, genre, titre, corps):
         self.bloc[source] = (len(self.bloc) + 100, version, genre)
 
-    def debloquer(self, source, numero):
-        del self.bloc[source]
+    def debloquer(self, numero, raison):
+        self.bloc = {s: b for s, b in self.bloc.items() if b[0] != numero}
 
     def proposer(self, numero, titre, corps):
         if not numero:
@@ -56,6 +78,8 @@ class FauxDepot:
 
 class TestPassages(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(setattr, sources.time, "sleep", sources.time.sleep)
+        sources.time.sleep = lambda _: None
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.tmp = Path(t.name)
@@ -63,6 +87,7 @@ class TestPassages(unittest.TestCase):
         self.amont = self.tmp / "amont.json"
         self.sh(self.tmp, "git", "init", "-q", "--bare", "-b", "main", str(self.distant))
         self.sh(self.tmp, "git", "clone", "-q", str(self.distant), str(self.clone))
+        self.sh(self.tmp, "git", "init", "-q", "-b", "main", str(self.tmp / "publication"))
         self.sh(self.clone, "git", "switch", "-q", "-C", "main")
         for s in "abc":
             (self.clone / s).write_text("1")
@@ -81,13 +106,18 @@ class TestPassages(unittest.TestCase):
     def sh(self, ou, *commande):
         return subprocess.run(commande, cwd=ou, check=True, capture_output=True, text=True).stdout.strip()
 
-    def passage(self, **amont):
+    def preparer(self, **amont):
         self.amont.write_text(json.dumps({"a": "1", "b": "1", "c": "1", **amont}))
-        self.sh(self.clone, "git", "fetch", "-q", "origin")
-        self.sh(self.clone, "git", "checkout", "-q", "--detach", "origin/main")
-        self.sh(self.clone, "git", "reset", "-q", "--hard", "origin/main")
-        plan = preparer(str(self.clone), self.conf, self.depot, self.tmp / "t")
-        publier(str(self.clone), json.loads(json.dumps(plan)), self.depot, str(self.distant), ("r[bot]", "r@r"))
+        return json.loads(json.dumps(preparer(
+            str(self.clone), self.conf, self.depot, str(self.distant), self.tmp / "t")))
+
+    def publier(self, plan):
+        # Un autre dossier, sans rien de ce que la préparation a laissé.
+        publier(str(self.tmp / "publication"), plan, self.depot, str(self.distant), ("r[bot]", "r@r"))
+
+    def passage(self, **amont):
+        plan = self.preparer(**amont)
+        self.publier(plan)
         return plan
 
     def fusionner(self):
@@ -141,27 +171,110 @@ class TestPassages(unittest.TestCase):
 
     def test_lecture_en_echec_n_empeche_pas_les_autres(self):
         self.conf["sources"]["b"]["verifier"] = "exit 1"
-        from epinglages import sources
-        self.addCleanup(setattr, sources.time, "sleep", sources.time.sleep)
-        sources.time.sleep = lambda _: None
         self.passage(a="2")
         self.assertEqual(self.contenu(BRANCHE)["a"], "2")
 
-    def test_main_rouge_relance_main_sans_bloquer(self):
+    def test_main_rouge_relance_main_puis_rejoue_la_pr(self):
         self.passage(a="2")
-        self.depot.ci, self.depot.rouge_main = "rouge", True
+        self.depot.ci, self.depot.etat_main = "rouge", Main("rouge")
         self.passage(a="2")
         self.assertEqual((self.depot.relances, self.depot.bloc), (1, {}))
+        self.assertTrue(self.depot.pr().douteux)
+        self.depot.etat_main = Main("vert", temoin=True)
+        plan = self.passage(a="2")
+        self.assertEqual((plan["genre"], self.depot.pr().essais, self.depot.pr().douteux), ("proposer", 1, False))
 
-    def test_branche_bougee_entre_temps_poussee_refusee(self):
+    def test_panne_de_ci_signalee_puis_issue_fermee(self):
+        self.passage(a="2")
+        self.depot.ci, self.depot.etat_main = "rouge", Main("rouge", tentatives=3)
+        self.passage(a="2")
+        self.assertEqual(self.depot.bloc["*"][1:], ("main-rouge", "alerte"))
+        self.depot.ci = "vert"
+        self.passage(a="2")
+        self.assertEqual(self.depot.bloc, {})
+
+    def test_branche_bougee_entre_temps_rien_n_est_ecrase(self):
         self.passage(a="2")
         self.depot.ci = "rouge"
-        self.amont.write_text(json.dumps({"a": "2", "b": "1", "c": "1"}))
-        self.sh(self.clone, "git", "checkout", "-q", "--detach", "origin/main")
-        plan = preparer(str(self.clone), self.conf, self.depot, self.tmp / "t")
+        plan = self.preparer(a="2")
         self.sh(self.distant, "git", "update-ref", f"refs/heads/{BRANCHE}", "main")
-        with self.assertRaises(RuntimeError):
-            publier(str(self.clone), plan, self.depot, str(self.distant), ("r", "r@r"))
+        self.depot.pr = lambda: PR(1, "b" * 40, {"a": "2"}, "attente")
+        self.publier(plan)
+        self.assertEqual(self.contenu(BRANCHE)["a"], "1")
+
+    def test_pr_fusionnee_pendant_la_preparation_pas_proposee_deux_fois(self):
+        self.passage(a="2")
+        self.fusionner()  # le clone est resté à l'ancien main
+        plan = self.preparer(a="2", b="2")
+        self.assertEqual([e["source"] for e in plan["lot"]], ["b"])
+        self.publier(plan)
+        self.assertEqual(self.contenu(BRANCHE), {"a": "2", "b": "2", "c": "1"})
+
+    def test_pr_fusionnee_entre_les_deux_etapes(self):
+        self.passage(a="2")
+        self.depot.ci = "rouge"
+        plan = self.preparer(a="2")
+        self.fusionner()
+        self.publier(plan)
+        self.assertIsNone(self.depot.ouverte)
+
+    def test_reprise_par_un_humain_pendant_la_preparation(self):
+        self.passage(a="2")
+        self.depot.ci = "rouge"
+        plan = self.preparer(a="2")
+        tete, self.depot.humaine = self.depot.pr().tete, True
+        self.publier(plan)
+        self.assertEqual(self.depot.pr().tete, tete)
+
+    def test_pr_laissee_a_un_humain_perd_la_fusion_automatique(self):
+        self.passage(a="2")
+        self.depot.humaine = self.depot.auto = True
+        self.passage(a="2")
+        self.assertEqual(self.depot.laissees, [1])
+
+    def test_pr_fermee_a_la_main_refuse_ses_versions(self):
+        self.passage(a="2", b="2")
+        self.depot.fermee, self.depot.ouverte = (1, {"a": "2", "b": "2"}), None
+        self.passage(a="2", b="2", c="2")
+        self.assertEqual({s: b[1:] for s, b in self.depot.bloc.items()},
+                         {"a": ("2", "refus"), "b": ("2", "refus")})
+        self.assertEqual(self.contenu(BRANCHE), {"a": "1", "b": "1", "c": "2"})
+        self.fusionner()
+        del self.depot.bloc["b"]  # issue fermée à la main : b seule est reprise
+        self.passage(a="2", b="2", c="2")
+        self.assertEqual(self.contenu(BRANCHE), {"a": "1", "b": "2", "c": "2"})
+
+    def test_correctif_qui_touche_aux_workflows_refuse(self):
+        self.conf["sources"]["a"]["appliquer"] = "mkdir -p .github/workflows; echo x > .github/workflows/x.yml"
+        plan = self.preparer(a="2")
+        self.assertIn(b".github/workflows/x.yml", base64.b64decode(plan["correctif"]))
+        with self.assertRaisesRegex(RuntimeError, "refusé"):
+            self.publier(plan)
+        self.assertIsNone(self.depot.ouverte)
+
+    def test_fichiers_binaires_crlf_et_supprimes_transmis(self):
+        self.conf["sources"]["a"]["appliquer"] = r"printf '\0\377\r\n' > image; printf 'x\r\n' > a; rm b"
+        self.passage(a="2")
+        lu = subprocess.run(["git", "show", f"{BRANCHE}:image"], cwd=self.distant, capture_output=True, check=True)
+        self.assertEqual(lu.stdout, b"\0\xff\r\n")
+        self.assertEqual(self.sh(self.distant, "git", "ls-tree", "--name-only", BRANCHE).split(), ["a", "c", "image"])
+
+    def test_preparation_lancee_seulement_s_il_y_a_a_ecrire(self):
+        self.conf["preparation"] = f"echo x >> {self.tmp}/npm"
+        self.assertFalse(self.passage()["agir"])
+        self.assertFalse((self.tmp / "npm").exists())
+        self.assertTrue(self.passage(a="2")["agir"])
+        self.assertTrue((self.tmp / "npm").exists())
+        self.assertFalse(self.passage(a="2")["agir"])
+
+    def test_version_illisible_n_ouvre_pas_d_issue(self):
+        plan = self.preparer(a="::error::gh api HTTP 503")
+        self.assertEqual((plan["lot"], plan["echecs"]), ([], {}))
+
+    def test_titre_trop_long_garde_le_nom_de_la_source(self):
+        lot = [{"source": "paquets", "nouvelle": "board-connection 0.22.6, docusaurus-steami 0.17.4"}]
+        self.assertEqual(titre_du_lot({"titre": "chore(configs): épingler {resume}"}, lot),
+                         "chore(configs): épingler paquets")
 
 
 if __name__ == "__main__":

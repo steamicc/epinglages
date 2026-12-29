@@ -1,0 +1,32 @@
+name: Épinglages, préparation
+description: Lit les versions amont et prépare la PR d'épinglage, avec un jeton en lecture seule.
+inputs:
+  robot:
+    description: Nom (slug) de la GitHub App.
+    default: semantic-release-updater
+outputs:
+  agir:
+    description: « true » s'il y a quelque chose à publier.
+    value: ${{ steps.plan.outputs.agir }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ROBOT: ${{ inputs.robot }}
+        HUSKY: "0"
+        PYTHONPATH: ${{ github.action_path }}/..
+        PLAN: ${{ runner.temp }}/epinglages/plan.json
+      run: |
+        mkdir -p "$(dirname "$PLAN")"
+        python3 -m epinglages preparer "$PLAN"
+        jq 'del(.correctif)' "$PLAN"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.plan.outputs.agir == 'true'
+      with:
+        name: epinglages
+        path: ${{ runner.temp }}/epinglages/plan.json
+        retention-days: 7
+        overwrite: true

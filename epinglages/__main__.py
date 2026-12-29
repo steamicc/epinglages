@@ -15,10 +15,14 @@ def main():
     etape, chemin = sys.argv[1:]
     conf = json.loads(Path(".github/epinglages.json").read_text())
     nom, slug = os.environ["GITHUB_REPOSITORY"], os.environ["ROBOT"]
-    depot = Depot(nom, conf["checks"], f"{slug}[bot]")
+    depot, distant = Depot(nom, conf["checks"], f"{slug}[bot]"), f"https://github.com/{nom}.git"
     if etape == "preparer":
         with tempfile.TemporaryDirectory() as t:
-            Path(chemin).write_text(json.dumps(preparer(os.getcwd(), conf, depot, t), ensure_ascii=False))
+            plan = preparer(os.getcwd(), conf, depot, distant, t)
+        Path(chemin).write_text(json.dumps(plan, ensure_ascii=False))
+        if sortie := os.environ.get("GITHUB_OUTPUT"):
+            with open(sortie, "a") as f:
+                f.write(f"agir={'true' if plan['agir'] else 'false'}\n")
         return
     if etape != "publier":
         sys.exit(__doc__)
@@ -28,7 +32,7 @@ def main():
     print(f"::add-mask::{secret}")
     os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
                       GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {secret}")
-    publier(os.getcwd(), lire_plan(chemin), depot, f"https://github.com/{nom}.git", identite)
+    publier(os.getcwd(), lire_plan(chemin), depot, distant, identite)
 
 
 main()
