@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  # Noms de jobs stables : `lint` et `tests` sont les checks exigés par le ruleset de main.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -28,3 +27,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 -m unittest -b
+
+  # Vert si tous les autres jobs du workflow le sont. Check exigé : ne pas le renommer.
+  ci-ok:
+    name: ci-ok
+    needs: [lint, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Lire le résultat des autres jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
